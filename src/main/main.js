@@ -22,6 +22,11 @@ const { fetchSalesforceEndpoint } = require('../services/salesforceReports');
 const { fetchMonthTasks, renderReportHtml } = require('../services/taskReport');
 const { htmlToPdf } = require('./reportPdf');
 const crypto = require('crypto');
+const { generateDemoTasks, toReportTasks } = require('../services/demo');
+
+// Modo demonstração: dados fictícios, pasta própria e sem Salesforce/Firebase
+const DEMO = process.argv.includes('--demo');
+if (DEMO) app.setPath('userData', path.join(app.getPath('appData'), 'painel-contencao-demo'));
 
 // --- Opções de administrador ---
 const { MASTER_ADMIN_EMAIL, SF_INSTANCE_URL } = require('../services/config');
@@ -113,6 +118,7 @@ function loadCachedData() {
 }
 
 function saveCachedData(data) {
+  if (DEMO) return;
   try {
     ensureDataDir();
     fs.writeFileSync(getCacheFilePath(), JSON.stringify(data, null, 2), 'utf-8');
@@ -200,7 +206,7 @@ let inMemoryState = {
 const rangeCache = new Map();
 
 // Carrega cache na inicialização
-const initialCache = loadCachedData();
+const initialCache = DEMO ? null : loadCachedData();
 if (initialCache && initialCache.allTasks) {
   // Reavalia tarefas do cache aplicando as regras vigentes (sem contaminação de domínio e sem falso-positivo de API)
   const updatedTasks = initialCache.allTasks.map(t => {
@@ -223,6 +229,11 @@ if (initialCache && initialCache.allTasks) {
     ...initialCache,
     allTasks: updatedTasks
   });
+}
+
+if (DEMO) {
+  inMemoryState.allTasks = generateDemoTasks();
+  inMemoryState.lastSync = Date.now();
 }
 
 function createWindow() {
@@ -258,6 +269,19 @@ function createWindow() {
 }
 
 async function performSync(notifyWebContents = true, targetMonth = null) {
+  if (DEMO) {
+    if (targetMonth) inMemoryState.selectedMonth = targetMonth;
+    inMemoryState.lastSync = Date.now();
+    const result = {
+      data: buildDashboardMetrics(inMemoryState.allTasks, inMemoryState.selectedMonth),
+      lastSync: inMemoryState.lastSync,
+      nextSync: nextSyncTimestamp
+    };
+    if (notifyWebContents && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('sync:status', { status: 'success', message: 'Dados de demonstração atualizados.', ...result });
+    }
+    return { success: true, ...result };
+  }
   try {
     if (notifyWebContents && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('sync:status', { status: 'syncing', message: 'Conectando ao Salesforce e baixando relatórios...' });
@@ -352,8 +376,22 @@ function setupAutoSync() {
 
 // Registro dos Handlers IPC
 function registerIpcHandlers() {
+  // No modo demo, estes canais são respondidos localmente
+  const demoHandlers = {
+    'auth:get-status': () => ({ authenticated: true, userName: 'Alice Moreira', userEmail: 'alice@example.com' }),
+    'auth:login': () => ({ success: true, user: 'Alice Moreira' }),
+    'auth:logout': () => ({ success: true }),
+    'auth:switch-account': () => ({ success: false, error: 'Indisponível no modo demonstração.' }),
+    'db:save-avatar': () => ({ success: true }),
+    'db:get-avatars': () => ({ success: true, data: [] }),
+    'db:get-dashboards': () => ({ success: true, data: [] }),
+    'system:open-task': () => null,
+    'admin:get-state': () => ({ isAdmin: false, isMaster: false, hasPassword: false, unlocked: false, email: '' })
+  };
+  const handle = (channel, listener) => ipcMain.handle(channel, (DEMO && demoHandlers[channel]) || listener);
+
   // Status de autenticação
-  ipcMain.handle('auth:get-status', async () => {
+  handle('auth:get-status', async () => {
     const tokens = loadTokens();
     if (!tokens || !tokens.access_token) {
       return { authenticated: false };
@@ -368,7 +406,7 @@ function registerIpcHandlers() {
   });
 
   // Login interativo via OAuth PKCE
-  ipcMain.handle('auth:login', async () => {
+  handle('auth:login', async () => {
     try {
       const tokens = await startLoginFlow();
       return { success: true, user: tokens.user_name || tokens.user_email };
@@ -378,14 +416,14 @@ function registerIpcHandlers() {
   });
 
   // Logout
-  ipcMain.handle('auth:logout', async () => {
+  handle('auth:logout', async () => {
     adminUnlocked = false;
     clearTokens();
     return { success: true };
   });
 
   // Trocar de conta (limpa anterior, faz login novo e sincroniza)
-  ipcMain.handle('auth:switch-account', async () => {
+  handle('auth:switch-account', async () => {
     try {
       adminUnlocked = false;
       clearTokens();
@@ -403,12 +441,12 @@ function registerIpcHandlers() {
   });
 
   // Disparo manual de sincronização
-  ipcMain.handle('sync:now', async (event, targetMonth = null) => {
+  handle('sync:now', async (event, targetMonth = null) => {
     return await performSync(true, targetMonth);
   });
 
   // Obter dados consolidados da dashboard
-  ipcMain.handle('dashboard:get-data', async (event, targetMonth = null) => {
+  handle('dashboard:get-data', async (event, targetMonth = null) => {
     inMemoryState.selectedMonth = targetMonth;
     const metrics = buildDashboardMetrics(inMemoryState.allTasks, targetMonth);
     return {
@@ -419,7 +457,7 @@ function registerIpcHandlers() {
   });
 
   // Ranking por período personalizado (data inicial/final). Não altera o mês selecionado.
-  ipcMain.handle('ranking:get-range', async (event, startIso, endIso) => {
+  handle('ranking:get-range', async (event, startIso, endIso) => {
     try {
       const isoRe = /^\d{4}-\d{2}-\d{2}$/;
       if (!isoRe.test(startIso) || !isoRe.test(endIso)) throw new Error('Datas inválidas.');
@@ -430,6 +468,8 @@ function registerIpcHandlers() {
       if (hit && Date.now() - hit.at < SYNC_INTERVAL_MS) {
         return { success: true, data: buildRangeMetrics(hit.tasks, startIso, endIso) };
       }
+
+      if (DEMO) return { success: true, data: buildRangeMetrics(inMemoryState.allTasks, startIso, endIso) };
 
       const raws = await fetchConcluidasForRange(startIso, endIso);
       const tasks = raws.flatMap(r => parseReportData(r.raw, 'concluidas'));
@@ -444,7 +484,7 @@ function registerIpcHandlers() {
   });
 
   // Obter tarefas detalhadas com filtros
-  ipcMain.handle('tasks:get-list', async (event, filters = {}) => {
+  handle('tasks:get-list', async (event, filters = {}) => {
     let list = [...inMemoryState.allTasks];
 
     if (filters.category && filters.category !== 'todos') {
@@ -528,20 +568,20 @@ function registerIpcHandlers() {
   });
 
   // Abertura de links externos
-  ipcMain.handle('system:open-task', (event, taskId) => {
+  handle('system:open-task', (event, taskId) => {
     if (!/^00T[A-Za-z0-9]+$/.test(String(taskId))) return;
     const instance = (loadTokens()?.instance_url || SF_INSTANCE_URL).replace(/\/$/, '');
     return shell.openExternal(`${instance}/lightning/r/Task/${taskId}/view`);
   });
 
-  ipcMain.handle('system:open-external', async (event, url) => {
+  handle('system:open-external', async (event, url) => {
     if (url && (url.startsWith('https://') || url.startsWith('http://'))) {
       await shell.openExternal(url);
     }
   });
 
   // Relatório em PDF das tarefas concluídas no mês selecionado
-  ipcMain.handle('report:export-month', async (event, monthYear) => {
+  handle('report:export-month', async (event, monthYear) => {
     try {
       const safeName = String(monthYear || '').replace(/[^\p{L}\p{N}]+/gu, '_');
       const { filePath } = await dialog.showSaveDialog(mainWindow, {
@@ -551,7 +591,7 @@ function registerIpcHandlers() {
       });
       if (!filePath) return { success: false, canceled: true };
 
-      const tasks = await fetchMonthTasks(monthYear);
+      const tasks = DEMO ? toReportTasks(inMemoryState.allTasks, monthYear) : await fetchMonthTasks(monthYear);
       if (tasks.length === 0) return { success: false, error: `Nenhuma tarefa concluída em ${monthYear}.` };
 
       const pdf = await htmlToPdf(renderReportHtml(monthYear, tasks), `Contenção · ${monthYear}`);
@@ -566,7 +606,7 @@ function registerIpcHandlers() {
   });
 
   // Salvar Avatar no Firebase
-  ipcMain.handle('db:save-avatar', async (event, analystName, base64Image) => {
+  handle('db:save-avatar', async (event, analystName, base64Image) => {
     try {
       await saveAvatarToFirebase(analystName, base64Image);
       return { success: true };
@@ -576,7 +616,7 @@ function registerIpcHandlers() {
   });
 
   // Obter Avatares do Firebase
-  ipcMain.handle('db:get-avatars', async () => {
+  handle('db:get-avatars', async () => {
     try {
       const avatars = await getAvatarsFromFirebase();
       return { success: true, data: avatars };
@@ -586,7 +626,7 @@ function registerIpcHandlers() {
   });
 
   // Obter todas Dashboards do Firebase
-  ipcMain.handle('db:get-dashboards', async () => {
+  handle('db:get-dashboards', async () => {
     try {
       const dashboards = await getDashboardsFromFirebase();
       return { success: true, data: dashboards };
@@ -596,7 +636,7 @@ function registerIpcHandlers() {
   });
 
   // Exportar tela para PDF
-  ipcMain.handle('system:export-pdf', async (event, title) => {
+  handle('system:export-pdf', async (event, title) => {
     try {
       const { filePath } = await dialog.showSaveDialog({
         title: 'Salvar PDF da Dashboard',
@@ -622,7 +662,7 @@ function registerIpcHandlers() {
   });
 
   // Limpar Cache
-  ipcMain.handle('system:clear-cache', async () => {
+  handle('system:clear-cache', async () => {
     try {
       const primary = getCacheFilePath();
       const fallback = path.join(LOCAL_DATA_DIR, 'cached_dashboard.json');
@@ -641,13 +681,13 @@ function registerIpcHandlers() {
   });
 
   // --- Opções de administrador ---
-  ipcMain.handle('admin:get-state', async () => {
+  handle('admin:get-state', async () => {
     const ctx = await getAdminContext();
     if (!ctx.isAdmin) adminUnlocked = false;
     return { isAdmin: ctx.isAdmin, isMaster: ctx.isMaster, hasPassword: ctx.hasPassword, unlocked: ctx.isAdmin && adminUnlocked, email: ctx.email };
   });
 
-  ipcMain.handle('admin:unlock', async (event, password) => {
+  handle('admin:unlock', async (event, password) => {
     try {
       const ctx = await getAdminContext();
       if (!ctx.isAdmin) return { success: false, error: 'Acesso restrito a administradores.' };
@@ -661,10 +701,10 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('admin:lock', () => { adminUnlocked = false; return { success: true }; });
+  handle('admin:lock', () => { adminUnlocked = false; return { success: true }; });
 
   // Define/altera a senha (somente conta master; se já existe, exige a senha atual)
-  ipcMain.handle('admin:set-password', async (event, newPassword, currentPassword) => {
+  handle('admin:set-password', async (event, newPassword, currentPassword) => {
     try {
       const ctx = await getAdminContext();
       if (!ctx.isMaster) return { success: false, error: 'Somente o administrador principal pode definir a senha.' };
@@ -681,14 +721,14 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('admin:list', async () => {
+  handle('admin:list', async () => {
     const g = await requireUnlockedAdmin();
     if (!g.ok) return { success: false, error: g.error };
     return { success: true, master: g.ctx.master, admins: g.ctx.admins };
   });
 
   // Concede a mesma permissão a um e-mail cadastrado no Salesforce (somente master)
-  ipcMain.handle('admin:add', async (event, emailRaw) => {
+  handle('admin:add', async (event, emailRaw) => {
     try {
       const g = await requireUnlockedAdmin();
       if (!g.ok) return { success: false, error: g.error };
@@ -716,7 +756,7 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('admin:remove', async (event, emailRaw) => {
+  handle('admin:remove', async (event, emailRaw) => {
     try {
       const g = await requireUnlockedAdmin();
       if (!g.ok) return { success: false, error: g.error };
@@ -731,10 +771,10 @@ function registerIpcHandlers() {
   });
 
   // Equipe: listar
-  ipcMain.handle('team:get', () => getRoster());
+  handle('team:get', () => getRoster());
 
   // Equipe: habilitar/desabilitar membro
-  ipcMain.handle('team:set-enabled', async (event, name, enabled) => {
+  handle('team:set-enabled', async (event, name, enabled) => {
     try {
       const g = await requireUnlockedAdmin();
       if (!g.ok) return { success: false, error: g.error };
@@ -755,7 +795,7 @@ function registerIpcHandlers() {
   });
 
   // Equipe: adicionar novo funcionário
-  ipcMain.handle('team:add', async (event, fullName, cargaPadrao) => {
+  handle('team:add', async (event, fullName, cargaPadrao) => {
     try {
       const g = await requireUnlockedAdmin();
       if (!g.ok) return { success: false, error: g.error };
@@ -786,7 +826,7 @@ function registerIpcHandlers() {
   });
 
   // Equipe: remover funcionário adicionado manualmente
-  ipcMain.handle('team:remove', async (event, name) => {
+  handle('team:remove', async (event, name) => {
     try {
       const g = await requireUnlockedAdmin();
       if (!g.ok) return { success: false, error: g.error };
@@ -808,7 +848,7 @@ function registerIpcHandlers() {
   });
 
   // Configurações do usuário
-  ipcMain.handle('system:get-settings', () => {
+  handle('system:get-settings', () => {
     try {
       ensureDataDir();
       const file = path.join(getDataDir(), 'user_settings.json');
@@ -820,7 +860,7 @@ function registerIpcHandlers() {
     return {};
   });
 
-  ipcMain.handle('system:save-settings', (event, settings) => {
+  handle('system:save-settings', (event, settings) => {
     try {
       ensureDataDir();
       const file = path.join(getDataDir(), 'user_settings.json');
@@ -844,7 +884,7 @@ function registerIpcHandlers() {
 app.whenReady().then(() => {
   registerIpcHandlers();
   createWindow();
-  startTeamSync();
+  if (!DEMO) startTeamSync();
   require('../services/updater').init(() => mainWindow);
 
   app.on('activate', () => {

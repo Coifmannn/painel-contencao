@@ -17,6 +17,14 @@ npm install
 npm start
 ```
 
+### Modo demonstração
+
+Para ver o painel com tarefas fictícias, sem Salesforce nem Firebase:
+
+```bash
+npm run demo
+```
+
 Para os demais usos, basta executar o atalho ou:
 
 ```bash

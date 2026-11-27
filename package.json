@@ -6,6 +6,7 @@
   "scripts": {
     "start": "electron .",
     "dev": "electron .",
+    "demo": "electron . --demo",
     "dist": "electron-builder --win",
     "build-dir": "electron-builder --win --dir",
     "release": "node scripts/release.js"
